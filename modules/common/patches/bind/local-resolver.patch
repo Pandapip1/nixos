@@ -20,7 +20,7 @@ pkgs.bind-resolver in flake.nix).
   they stay open for reuse; useful when connections are expensive (Tor).
 - prefetch-percent N: also refresh a cached RRset once it is N% through its
   original TTL, answering from the cache meanwhile.
-- TCP connections to servers are only reused while idle, never shared by
+- tcp-pipelining no: TCP connections to servers are only reused while idle, never shared by
   queries in flight at the same time (pipelined). Some servers reset a
   connection that receives a second query before answering the first
   (Route 53, which serves every CloudFront distribution, does), and that
@@ -35,16 +35,29 @@ pkgs.bind-resolver in flake.nix).
   that setting after computing the timeout, so their queries got the UDP
   timeout (800 ms for a server not yet measured), shorter than Tor ever
   takes to connect a stream.
-- A TCP connection on which a query timed out before any answer ever
-  arrived is closed, and one whose queries were all abandoned unanswered is
+- tcp-close-unanswered yes: a TCP connection on which a query timed out
+  before any answer ever arrived is closed, and one whose queries were all abandoned unanswered is
   not kept for reuse. Through Tor's transparent proxy the connection is
   accepted locally whether or not the server can be reached; kept open (for
   up to tcp-reuse-timeout), Tor went on trying to reach the dead server for
   its full 120 s, spoiling a circuit every CircuitStreamTimeout, and with a
   few dead servers at once every other query waited for circuits.
+  Both are options (off by default, as upstream) because BIND's own unit
+  tests (dispatch_test: a second query shares a busy connection) check the
+  upstream behaviour; named.conf turns them on.
 
+- Root contexts: a view with "root-context-priority { names; };" is a root
+  context (its own root hints, trust anchor, resolver and cache; normally
+  match-clients { none; }), preferred for the names listed. Every other
+  view of the class gets a reference to each root context
+  (dns_view_t.rootctx), for the multiroot query plugin
+  (bin/plugins/multiroot.c, copied in from
+  modules/common/patches/bind/multiroot/ and added to the plugins'
+  Makefile.in), which resolves each recursive query in all of them and
+  picks one answer; see that file. NS_QUERYATTR_ROOTCTXDONE marks a query
+  the plugin has decided.
 diff --git a/bin/named/config.c b/bin/named/config.c
-index 3c2a505..e7aa6dd 100644
+index 3c2a505..9998753 100644
 --- a/bin/named/config.c
 +++ b/bin/named/config.c
 @@ -96,11 +96,13 @@ options {\n\
@@ -61,8 +74,17 @@ index 3c2a505..e7aa6dd 100644
  #	responselog <boolean>;\n\
  	rrset-order { order random; };\n\
  	secroots-file \"named.secroots\";\n\
+@@ -123,6 +125,8 @@ options {\n\
+ 	tcp-listen-queue 10;\n\
+ 	tcp-receive-buffer 0;\n\
+ 	tcp-reuse-timeout 50;\n\
++	tcp-close-unanswered no;\n\
++	tcp-pipelining yes;\n\
+ 	tcp-send-buffer 0;\n\
+ #	tkey-gssapi-credential <none>\n\
+ 	transfer-message-size 20480;\n\
 diff --git a/bin/named/server.c b/bin/named/server.c
-index e094c41..afeb649 100644
+index e094c41..224a37c 100644
 --- a/bin/named/server.c
 +++ b/bin/named/server.c
 @@ -4922,7 +4922,7 @@ configure_view(dns_view_t *view, dns_viewlist_t *viewlist, cfg_obj_t *config,
@@ -105,7 +127,100 @@ index e094c41..afeb649 100644
  	/*
  	 * For now, there is only one kind of trusted keys, the
  	 * "security roots".
-@@ -10160,6 +10177,24 @@ cleanup:
+@@ -6145,6 +6162,32 @@ configure_view(dns_view_t *view, dns_viewlist_t *viewlist, cfg_obj_t *config,
+ 		view->redirectzone = NULL;
+ 	}
+ 
++	/*
++	 * Root contexts (local patch): a view with root-context-priority
++	 * resolves from a root of its own; see load_configuration().
++	 */
++	if (voptions != NULL) {
++		const cfg_obj_t *rcp = NULL;
++
++		if (cfg_map_get(voptions, "root-context-priority", &rcp) ==
++		    ISC_R_SUCCESS)
++		{
++			for (element = cfg_list_first(rcp); element != NULL;
++			     element = cfg_list_next(element))
++			{
++				dns_fixedname_t fprio;
++				dns_name_t *prio = dns_fixedname_initname(&fprio);
++
++				CHECK(dns_name_fromstring(
++					prio,
++					cfg_obj_asstring(
++						cfg_listelt_value(element)),
++					dns_rootname, 0, NULL));
++				CHECK(dns_view_addrootctxpriority(view, prio));
++			}
++		}
++	}
++
+ 	/*
+ 	 * Exceptions to DNSSEC validation.
+ 	 */
+@@ -8806,6 +8849,17 @@ load_configuration(const char *filename, named_server_t *server,
+ 
+ 	dns_dispatchmgr_setreusetimeout(named_g_dispatchmgr, reuse);
+ 
++	{
++		const cfg_obj_t *pobj = NULL, *cobj = NULL;
++		result = named_config_get(maps, "tcp-pipelining", &pobj);
++		INSIST(result == ISC_R_SUCCESS);
++		result = named_config_get(maps, "tcp-close-unanswered", &cobj);
++		INSIST(result == ISC_R_SUCCESS);
++		dns_dispatchmgr_settcpquirks(named_g_dispatchmgr,
++					     !cfg_obj_asboolean(pobj),
++					     cfg_obj_asboolean(cobj));
++	}
++
+ #define CAP_IF_NOT_ZERO(v, min, max) \
+ 	if (v > 0 && v < min) {      \
+ 		v = min;             \
+@@ -9436,6 +9490,41 @@ load_configuration(const char *filename, named_server_t *server,
+ 		dns_view_detach(&view);
+ 	}
+ 
++	/*
++	 * Root contexts (local patch): every view that isn't one gets a
++	 * reference to each root context of its class, for the query plugin
++	 * that resolves each query in all of them.
++	 */
++	for (dns_view_t *v = ISC_LIST_HEAD(viewlist); v != NULL;
++	     v = ISC_LIST_NEXT(v, link))
++	{
++		if (v->nrootctx_priority != 0) {
++			continue;
++		}
++		for (dns_view_t *c = ISC_LIST_HEAD(viewlist); c != NULL;
++		     c = ISC_LIST_NEXT(c, link))
++		{
++			if (c->nrootctx_priority == 0 || c->rdclass != v->rdclass)
++			{
++				continue;
++			}
++			result = dns_view_addrootctx(v, c);
++			if (result != ISC_R_SUCCESS) {
++				isc_log_write(named_g_lctx,
++					      NAMED_LOGCATEGORY_GENERAL,
++					      NAMED_LOGMODULE_SERVER,
++					      ISC_LOG_ERROR,
++					      "view '%s': too many root contexts",
++					      v->name);
++				goto cleanup_cachelist;
++			}
++			isc_log_write(named_g_lctx, NAMED_LOGCATEGORY_GENERAL,
++				      NAMED_LOGMODULE_SERVER, ISC_LOG_INFO,
++				      "view '%s': root context '%s'", v->name,
++				      c->name);
++		}
++	}
++
+ 	/*
+ 	 * Create (or recreate) the built-in views.
+ 	 */
+@@ -10160,6 +10249,24 @@ cleanup:
  	return result;
  }
  
@@ -130,7 +245,7 @@ index e094c41..afeb649 100644
  static void
  run_server(void *arg) {
  	isc_result_t result;
-@@ -10185,6 +10220,8 @@ run_server(void *arg) {
+@@ -10185,6 +10292,8 @@ run_server(void *arg) {
  					  named_g_dispatchmgr, geoip,
  					  &server->interfacemgr),
  		   "creating interface manager");
@@ -139,11 +254,104 @@ index e094c41..afeb649 100644
  
  	isc_timer_create(named_g_mainloop, interface_timer_tick, server,
  			 &server->interface_timer);
+diff --git a/bin/plugins/Makefile.in b/bin/plugins/Makefile.in
+index fe6763c..bcb5d2b 100644
+--- a/bin/plugins/Makefile.in
++++ b/bin/plugins/Makefile.in
+@@ -158,6 +158,12 @@ am__v_lt_1 =
+ filter_a_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
+ 	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(AM_CFLAGS) $(CFLAGS) \
+ 	$(filter_a_la_LDFLAGS) $(LDFLAGS) -o $@
++multiroot_la_LIBADD =
++am_multiroot_la_OBJECTS = multiroot.lo
++multiroot_la_OBJECTS = $(am_multiroot_la_OBJECTS)
++multiroot_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
++	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(AM_CFLAGS) $(CFLAGS) \
++	$(multiroot_la_LDFLAGS) $(LDFLAGS) -o $@
+ filter_aaaa_la_LIBADD =
+ am_filter_aaaa_la_OBJECTS = filter-aaaa.lo
+ filter_aaaa_la_OBJECTS = $(am_filter_aaaa_la_OBJECTS)
+@@ -181,7 +187,8 @@ DEFAULT_INCLUDES = -I.@am__isrc@ -I$(top_builddir)
+ depcomp = $(SHELL) $(top_srcdir)/depcomp
+ am__maybe_remake_depfiles = depfiles
+ am__depfiles_remade = ./$(DEPDIR)/filter-a.Plo \
+-	./$(DEPDIR)/filter-aaaa.Plo
++	./$(DEPDIR)/filter-aaaa.Plo \
++	./$(DEPDIR)/multiroot.Plo
+ am__mv = mv -f
+ COMPILE = $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) \
+ 	$(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS)
+@@ -201,8 +208,8 @@ AM_V_CCLD = $(am__v_CCLD_@AM_V@)
+ am__v_CCLD_ = $(am__v_CCLD_@AM_DEFAULT_V@)
+ am__v_CCLD_0 = @echo "  CCLD    " $@;
+ am__v_CCLD_1 = 
+-SOURCES = $(filter_a_la_SOURCES) $(filter_aaaa_la_SOURCES)
+-DIST_SOURCES = $(filter_a_la_SOURCES) $(filter_aaaa_la_SOURCES)
++SOURCES = $(filter_a_la_SOURCES) $(filter_aaaa_la_SOURCES) $(multiroot_la_SOURCES)
++DIST_SOURCES = $(filter_a_la_SOURCES) $(filter_aaaa_la_SOURCES) $(multiroot_la_SOURCES)
+ am__can_run_installinfo = \
+   case $$AM_UPDATE_INFO_DIR in \
+     n|no|NO) false;; \
+@@ -494,7 +501,9 @@ LIBISCCC_CFLAGS = \
+ LIBISCCC_LIBS = \
+ 	$(top_builddir)/lib/isccc/libisccc.la
+ 
+-pkglib_LTLIBRARIES = filter-aaaa.la filter-a.la
++pkglib_LTLIBRARIES = filter-aaaa.la filter-a.la multiroot.la
++multiroot_la_SOURCES = multiroot.c
++multiroot_la_LDFLAGS = -avoid-version -module -shared -export-dynamic
+ filter_aaaa_la_SOURCES = filter-aaaa.c
+ filter_a_la_SOURCES = filter-a.c
+ filter_aaaa_la_LDFLAGS = -avoid-version -module -shared -export-dynamic
+@@ -574,6 +583,9 @@ filter-a.la: $(filter_a_la_OBJECTS) $(filter_a_la_DEPENDENCIES) $(EXTRA_filter_a
+ filter-aaaa.la: $(filter_aaaa_la_OBJECTS) $(filter_aaaa_la_DEPENDENCIES) $(EXTRA_filter_aaaa_la_DEPENDENCIES) 
+ 	$(AM_V_CCLD)$(filter_aaaa_la_LINK) -rpath $(pkglibdir) $(filter_aaaa_la_OBJECTS) $(filter_aaaa_la_LIBADD) $(LIBS)
+ 
++multiroot.la: $(multiroot_la_OBJECTS) $(multiroot_la_DEPENDENCIES) $(EXTRA_multiroot_la_DEPENDENCIES) 
++	$(AM_V_CCLD)$(multiroot_la_LINK) -rpath $(pkglibdir) $(multiroot_la_OBJECTS) $(multiroot_la_LIBADD) $(LIBS)
++
+ mostlyclean-compile:
+ 	-rm -f *.$(OBJEXT)
+ 
+@@ -582,6 +594,7 @@ distclean-compile:
+ 
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/filter-a.Plo@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/filter-aaaa.Plo@am__quote@ # am--include-marker
++@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/multiroot.Plo@am__quote@ # am--include-marker
+ 
+ $(am__depfiles_remade):
+ 	@$(MKDIR_P) $(@D)
+@@ -756,6 +769,7 @@ clean-am: clean-generic clean-libtool clean-pkglibLTLIBRARIES \
+ distclean: distclean-am
+ 	-rm -f ./$(DEPDIR)/filter-a.Plo
+ 	-rm -f ./$(DEPDIR)/filter-aaaa.Plo
++	-rm -f ./$(DEPDIR)/multiroot.Plo
+ 	-rm -f Makefile
+ distclean-am: clean-am distclean-compile distclean-generic \
+ 	distclean-tags
+@@ -807,6 +821,7 @@ installcheck-am:
+ maintainer-clean: maintainer-clean-am
+ 	-rm -f ./$(DEPDIR)/filter-a.Plo
+ 	-rm -f ./$(DEPDIR)/filter-aaaa.Plo
++	-rm -f ./$(DEPDIR)/multiroot.Plo
+ 	-rm -f Makefile
+ maintainer-clean-am: distclean-am maintainer-clean-generic
+ 
 diff --git a/lib/dns/dispatch.c b/lib/dns/dispatch.c
-index 277a96b..e4095bd 100644
+index 277a96b..2151d39 100644
 --- a/lib/dns/dispatch.c
 +++ b/lib/dns/dispatch.c
-@@ -143,6 +143,12 @@ struct dns_dispatch {
+@@ -64,6 +64,9 @@ struct dns_dispatchmgr {
+ 	isc_nm_t *nm;
+ 
+ 	unsigned int reuse_timeout;
++	/* Local patch; see dns_dispatchmgr_settcpquirks(). */
++	bool tcp_nopipeline;
++	bool tcp_closeunanswered;
+ 
+ 	uint32_t nloops;
+ 
+@@ -143,6 +146,12 @@ struct dns_dispatch {
  
  	unsigned int timedout;
  
@@ -156,7 +364,7 @@ index 277a96b..e4095bd 100644
  	struct cds_lfht_node ht_node;
  	struct rcu_head rcu_head;
  };
-@@ -693,6 +699,7 @@ tcp_recv_success(dns_dispatch_t *disp, isc_region_t *region,
+@@ -693,6 +702,7 @@ tcp_recv_success(dns_dispatch_t *disp, isc_region_t *region,
  			     "got DNS query instead of answer");
  		return ISC_R_UNEXPECTED;
  	}
@@ -164,7 +372,7 @@ index 277a96b..e4095bd 100644
  
  	/*
  	 * We have a valid response; find the associated dispentry by
-@@ -916,6 +923,29 @@ tcp_recv(isc_nmhandle_t *handle, isc_result_t eresult, isc_region_t *region,
+@@ -916,6 +926,30 @@ tcp_recv(isc_nmhandle_t *handle, isc_result_t eresult, isc_region_t *region,
  		break;
  	}
  
@@ -180,7 +388,8 @@ index 277a96b..e4095bd 100644
 +	 * starves every other query of circuits.
 +	 */
 +	if (eresult == ISC_R_TIMEDOUT && !disp->answered &&
-+	    disp->state == DNS_DISPATCHSTATE_CONNECTED && false)
++	    disp->state == DNS_DISPATCHSTATE_CONNECTED &&
++	    disp->mgr->tcp_closeunanswered)
 +	{
 +		if (isc_log_wouldlog(dns_lctx, ISC_LOG_DEBUG(90))) {
 +			isc_sockaddr_format(&peer, buf, sizeof(buf));
@@ -194,7 +403,22 @@ index 277a96b..e4095bd 100644
  	/*
  	 * Phase 5: Resume reading if there are still active responses
  	 */
-@@ -1256,14 +1286,23 @@ dispatch_gettcp(dns_dispatchmgr_t *mgr, const isc_sockaddr_t *localaddr,
+@@ -1103,6 +1137,14 @@ dns_dispatchmgr_setreusetimeout(dns_dispatchmgr_t *mgr,
+ 	mgr->reuse_timeout = reuse_timeout;
+ }
+ 
++void
++dns_dispatchmgr_settcpquirks(dns_dispatchmgr_t *mgr, bool nopipeline,
++			     bool closeunanswered) {
++	REQUIRE(VALID_DISPATCHMGR(mgr));
++	mgr->tcp_nopipeline = nopipeline;
++	mgr->tcp_closeunanswered = closeunanswered;
++}
++
+ static void
+ dispatchmgr_destroy(dns_dispatchmgr_t *mgr) {
+ 	REQUIRE(VALID_DISPATCHMGR(mgr));
+@@ -1256,12 +1298,24 @@ dispatch_gettcp(dns_dispatchmgr_t *mgr, const isc_sockaddr_t *localaddr,
  			/* A dispatch in indeterminate state, skip it */
  			break;
  		case DNS_DISPATCHSTATE_CONNECTED:
@@ -208,23 +432,22 @@ index 277a96b..e4095bd 100644
 +			 * (CloudFront), for one. A busy connection is passed
 +			 * over and the query gets a connection of its own.
 +			 */
-+			if (disp->requests == 0 || true) {
++			if (disp->requests == 0 || !mgr->tcp_nopipeline) {
 +				dns_dispatch_attach(disp, &disp_connected);
 +			}
  			break;
  		case DNS_DISPATCHSTATE_CONNECTING:
 -			/* We found "a" dispatch, store it for later */
 -			if (disp_fallback == NULL) {
--				dns_dispatch_attach(disp, &disp_fallback);
--			}
 +			/*
 +			 * A connection still being set up already has a query
 +			 * waiting for it; adding another would pipeline them.
-+			 */ if (disp_fallback == NULL) dns_dispatch_attach(disp, &disp_fallback);
++			 */
++			if (!mgr->tcp_nopipeline && disp_fallback == NULL) {
+ 				dns_dispatch_attach(disp, &disp_fallback);
+ 			}
  			break;
- 		case DNS_DISPATCHSTATE_CANCELED:
- 			/* A canceled dispatch, skip it. */
-@@ -1805,8 +1844,13 @@ tcp_dispentry_cancel(dns_dispentry_t *resp, isc_result_t result) {
+@@ -1805,8 +1859,13 @@ tcp_dispentry_cancel(dns_dispentry_t *resp, isc_result_t result) {
  			 * leaving the socket stuck in CLOSE-WAIT.  If the
  			 * dispatch is already shutting down, leave it alone so
  			 * it can be torn down.
@@ -235,11 +458,11 @@ index 277a96b..e4095bd 100644
 +			 * connections aren't reused.
  			 */
 -			if (disp->mgr->reuse_timeout > 0) {
-+			if (disp->mgr->reuse_timeout > 0 && (true || disp->answered)) {
++			if (disp->mgr->reuse_timeout > 0 && (disp->answered || !disp->mgr->tcp_closeunanswered)) {
  				tcp_startrecv_idle(disp);
  			} else if (disp->reading) {
  				dispentry_log(resp, ISC_LOG_DEBUG(90),
-@@ -2448,3 +2492,33 @@ dns_dispatch_checkperm(dns_dispatch_t *disp) {
+@@ -2448,3 +2507,33 @@ dns_dispatch_checkperm(dns_dispatch_t *disp) {
  
  	return isc_nm_xfr_checkperm(disp->handle);
  }
@@ -274,10 +497,10 @@ index 277a96b..e4095bd 100644
 +	rcu_read_unlock();
 +}
 diff --git a/lib/dns/include/dns/dispatch.h b/lib/dns/include/dns/dispatch.h
-index 402e59f..e44b59e 100644
+index 402e59f..823937e 100644
 --- a/lib/dns/include/dns/dispatch.h
 +++ b/lib/dns/include/dns/dispatch.h
-@@ -155,6 +155,13 @@ dns_dispatchmgr_setavailports(dns_dispatchmgr_t *mgr, isc_portset_t *v4portset,
+@@ -155,6 +155,29 @@ dns_dispatchmgr_setavailports(dns_dispatchmgr_t *mgr, isc_portset_t *v4portset,
   *\li	v6portset is NULL or a valid port set
   */
  
@@ -286,6 +509,22 @@ index 402e59f..e44b59e 100644
 +/*%<
 + * Restart the idle (tcp-reuse-timeout) timer of every idle, connected TCP
 + * connection on the current loop to 'peer', so it stays open for reuse.
++ */
++
++void
++dns_dispatchmgr_settcpquirks(dns_dispatchmgr_t *mgr, bool nopipeline,
++			     bool closeunanswered);
++/*%<
++ * Local patch, both off by default (upstream behaviour):
++ *
++ * nopipeline: reuse an outgoing TCP connection only while no query is in
++ * flight on it, never sending a second query before the first is answered.
++ * Some servers reset a connection that receives one (Route 53).
++ *
++ * closeunanswered: close an outgoing TCP connection on which a query timed
++ * out before any answer ever arrived, and never keep such a connection for
++ * reuse. Through a proxy that accepts connections locally (Tor's
++ * transparent proxy) it may never have reached its server.
 + */
 +
  void
@@ -354,10 +593,39 @@ index e6021a5..8c4cd10 100644
  dns_resolver_gettimeout(dns_resolver_t *resolver);
  /*%<
 diff --git a/lib/dns/include/dns/view.h b/lib/dns/include/dns/view.h
-index 52726cb..c361c6f 100644
+index 52726cb..2e4ead2 100644
 --- a/lib/dns/include/dns/view.h
 +++ b/lib/dns/include/dns/view.h
-@@ -159,6 +159,7 @@ struct dns_view {
+@@ -80,6 +80,8 @@
+ 
+ ISC_LANG_BEGINDECLS
+ 
++#define DNS_VIEW_MAXROOTCTX 8
++
+ struct dns_view {
+ 	/* Unlocked. */
+ 	unsigned int	   magic;
+@@ -102,6 +104,19 @@ struct dns_view {
+ 	dns_keytable_t *secroots_priv;
+ 	dns_ntatable_t *ntatable_priv;
+ 
++	/*
++	 * Root contexts (local patch). A view configured with
++	 * "root-context-priority" is a root context: it resolves from a root
++	 * of its own and is preferred for the names listed (rootctx_priority).
++	 * Every other view keeps references to the root contexts
++	 * (rootctx), for a query plugin that resolves each query in all of
++	 * them and picks one answer. Set while configuring, then read-only.
++	 */
++	dns_name_t  **rootctx_priority;
++	unsigned int  nrootctx_priority;
++	dns_view_t   *rootctx[DNS_VIEW_MAXROOTCTX];
++	unsigned int  nrootctx;
++
+ 	isc_mutex_t lock;
+ 	bool	    frozen;
+ 	bool	    cacheshared;
+@@ -159,6 +174,7 @@ struct dns_view {
  	char		     *nta_file;
  	dns_ttl_t	      prefetch_trigger;
  	dns_ttl_t	      prefetch_eligible;
@@ -365,6 +633,26 @@ index 52726cb..c361c6f 100644
  	in_port_t	      dstport;
  	dns_aclenv_t	     *aclenv;
  	dns_rdatatype_t	      preferred_glue;
+@@ -1355,4 +1371,19 @@ dns_view_setmaxqueries(dns_view_t *view, uint16_t max_queries);
+  *\li	'max_queries' is greater than 0.
+  */
+ 
++isc_result_t
++dns_view_addrootctxpriority(dns_view_t *view, const dns_name_t *name);
++/*%<
++ * Local patch: make 'view' a root context preferred for 'name' and
++ * the names below it.
++ */
++
++isc_result_t
++dns_view_addrootctx(dns_view_t *view, dns_view_t *ctx);
++/*%<
++ * Local patch: give 'view' a reference to the root context 'ctx',
++ * released when the last reference to 'view' goes. ISC_R_NOSPACE when
++ * 'view' already has DNS_VIEW_MAXROOTCTX.
++ */
++
+ ISC_LANG_ENDDECLS
 diff --git a/lib/dns/qpcache.c b/lib/dns/qpcache.c
 index b567fc6..e5ad8ac 100644
 --- a/lib/dns/qpcache.c
@@ -816,6 +1104,76 @@ index 4dcfb09..aa62a3d 100644
 +
 +	resolver->tcpallowance = ISC_MIN(ms, MAX_SINGLE_QUERY_TIMEOUT);
 +}
+diff --git a/lib/dns/view.c b/lib/dns/view.c
+index 3aafc75..bc31eba 100644
+--- a/lib/dns/view.c
++++ b/lib/dns/view.c
+@@ -408,6 +408,15 @@ destroy(dns_view_t *view) {
+ 	isc_mutex_destroy(&view->lock);
+ 	isc_refcount_destroy(&view->references);
+ 	isc_refcount_destroy(&view->weakrefs);
++	for (unsigned int i = 0; i < view->nrootctx_priority; i++) {
++		dns_name_free(view->rootctx_priority[i], view->mctx);
++		isc_mem_put(view->mctx, view->rootctx_priority[i],
++			    sizeof(dns_name_t));
++	}
++	if (view->rootctx_priority != NULL) {
++		isc_mem_cput(view->mctx, view->rootctx_priority,
++			     view->nrootctx_priority, sizeof(dns_name_t *));
++	}
+ 	isc_mem_free(view->mctx, view->nta_file);
+ 	isc_mem_free(view->mctx, view->name);
+ 	if (view->hooktable != NULL && view->hooktable_free != NULL) {
+@@ -534,6 +543,12 @@ dns_view_detach(dns_view_t **viewp) {
+ 			dns_zone_detach(&rdzone);
+ 		}
+ 
++		/* Root contexts (local patch). */
++		for (unsigned int i = 0; i < view->nrootctx; i++) {
++			dns_view_detach(&view->rootctx[i]);
++		}
++		view->nrootctx = 0;
++
+ 		dns_view_weakdetach(&view);
+ 	}
+ }
+@@ -2472,3 +2487,36 @@ dns_view_setmaxqueries(dns_view_t *view, uint16_t max_queries) {
+ 
+ 	view->max_queries = max_queries;
+ }
++
++/*
++ * Root contexts (local patch); see dns_view_t.
++ */
++isc_result_t
++dns_view_addrootctxpriority(dns_view_t *view, const dns_name_t *name) {
++	dns_name_t *copy = NULL;
++
++	REQUIRE(DNS_VIEW_VALID(view));
++	REQUIRE(!view->frozen);
++
++	view->rootctx_priority = isc_mem_creget(
++		view->mctx, view->rootctx_priority, view->nrootctx_priority,
++		view->nrootctx_priority + 1, sizeof(dns_name_t *));
++	copy = isc_mem_get(view->mctx, sizeof(*copy));
++	dns_name_init(copy, NULL);
++	dns_name_dup(name, view->mctx, copy);
++	view->rootctx_priority[view->nrootctx_priority++] = copy;
++	return ISC_R_SUCCESS;
++}
++
++isc_result_t
++dns_view_addrootctx(dns_view_t *view, dns_view_t *ctx) {
++	REQUIRE(DNS_VIEW_VALID(view));
++	REQUIRE(DNS_VIEW_VALID(ctx));
++	REQUIRE(view != ctx);
++
++	if (view->nrootctx == DNS_VIEW_MAXROOTCTX) {
++		return ISC_R_NOSPACE;
++	}
++	dns_view_attach(ctx, &view->rootctx[view->nrootctx++]);
++	return ISC_R_SUCCESS;
++}
 diff --git a/lib/isc/netmgr/udp.c b/lib/isc/netmgr/udp.c
 index 51fe20c..102f133 100644
 --- a/lib/isc/netmgr/udp.c
@@ -831,10 +1189,19 @@ index 51fe20c..102f133 100644
  	if (r < 0) {
  		result = isc_errno_toresult(errno);
 diff --git a/lib/isccfg/namedconf.c b/lib/isccfg/namedconf.c
-index fce279f..236a7df 100644
+index fce279f..f9ccfe4 100644
 --- a/lib/isccfg/namedconf.c
 +++ b/lib/isccfg/namedconf.c
-@@ -2243,6 +2243,7 @@ static cfg_clausedef_t view_clauses[] = {
+@@ -1441,6 +1441,8 @@ static cfg_clausedef_t options_clauses[] = {
+ 	{ "tcp-listen-queue", &cfg_type_uint32, 0 },
+ 	{ "tcp-receive-buffer", &cfg_type_uint32, 0 },
+ 	{ "tcp-reuse-timeout", &cfg_type_uint32, 0 },
++	{ "tcp-close-unanswered", &cfg_type_boolean, 0 },
++	{ "tcp-pipelining", &cfg_type_boolean, 0 },
+ 	{ "tcp-send-buffer", &cfg_type_uint32, 0 },
+ 	{ "tkey-dhkey", NULL, CFG_CLAUSEFLAG_ANCIENT },
+ 	{ "tkey-domain", &cfg_type_qstring, CFG_CLAUSEFLAG_OBSOLETE },
+@@ -2243,6 +2245,7 @@ static cfg_clausedef_t view_clauses[] = {
  	{ "nxdomain-redirect", &cfg_type_astring, 0 },
  	{ "preferred-glue", &cfg_type_astring, 0 },
  	{ "prefetch", &cfg_type_prefetch, 0 },
@@ -842,7 +1209,7 @@ index fce279f..236a7df 100644
  	{ "provide-ixfr", &cfg_type_boolean, 0 },
  	{ "qname-minimization", &cfg_type_qminmethod, 0 },
  	/*
-@@ -2262,6 +2263,7 @@ static cfg_clausedef_t view_clauses[] = {
+@@ -2262,6 +2265,7 @@ static cfg_clausedef_t view_clauses[] = {
  	  CFG_CLAUSEFLAG_ANCIENT },
  	{ "resolver-query-timeout", &cfg_type_uint32, 0 },
  	{ "resolver-retry-interval", &cfg_type_uint32, CFG_CLAUSEFLAG_ANCIENT },
@@ -850,6 +1217,14 @@ index fce279f..236a7df 100644
  	{ "response-padding", &cfg_type_resppadding, 0 },
  	{ "response-policy", &cfg_type_rpz, 0 },
  	{ "rfc2308-type1", NULL, CFG_CLAUSEFLAG_ANCIENT },
+@@ -2301,6 +2305,7 @@ static cfg_clausedef_t view_only_clauses[] = {
+ 	{ "match-clients", &cfg_type_bracketed_aml, 0 },
+ 	{ "match-destinations", &cfg_type_bracketed_aml, 0 },
+ 	{ "match-recursive-only", &cfg_type_boolean, 0 },
++	{ "root-context-priority", &cfg_type_namelist, 0 },
+ 	{ NULL, NULL, 0 }
+ };
+ 
 diff --git a/lib/ns/include/ns/interfacemgr.h b/lib/ns/include/ns/interfacemgr.h
 index 35cd8f7..de91227 100644
 --- a/lib/ns/include/ns/interfacemgr.h
@@ -869,6 +1244,19 @@ index 35cd8f7..de91227 100644
  void
  ns_interfacemgr_routeconnect(ns_interfacemgr_t *mgr);
  /*%
+diff --git a/lib/ns/include/ns/query.h b/lib/ns/include/ns/query.h
+index ed3ad84..0a0afd9 100644
+--- a/lib/ns/include/ns/query.h
++++ b/lib/ns/include/ns/query.h
+@@ -174,6 +174,8 @@ struct ns_query {
+ #define NS_QUERYATTR_RRL_CHECKED     0x010000
+ #define NS_QUERYATTR_REDIRECT	     0x020000
+ #define NS_QUERYATTR_ANSWERED	     0x040000
++/* Local patch: the multiroot plugin chose this view for the query. */
++#define NS_QUERYATTR_ROOTCTXDONE 0x080000
+ 
+ typedef struct query_ctx query_ctx_t;
+ 
 diff --git a/lib/ns/interfacemgr.c b/lib/ns/interfacemgr.c
 index 5a835f2..e0b8457 100644
 --- a/lib/ns/interfacemgr.c

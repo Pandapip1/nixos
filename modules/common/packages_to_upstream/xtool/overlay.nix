@@ -1,30 +1,6 @@
 {
   nixpkgs.overlays = [
     (final: _: {
-      # The Rust code-signing library (apple-codesign) that swift-rcodesign wraps,
-      # built from the swift-rcodesign checkout itself. Upstream's Package.swift
-      # downloads it prebuilt (an artifact bundle); package.nix points that at this.
-      rcodesign-ffi =
-        with final;
-        rustPlatform.buildRustPackage {
-          pname = "rcodesign-ffi";
-          version = "0.2.0";
-          inherit (xtool) src;
-
-          cargoHash = "sha256-/Rz0y/XB0MimII0Vh6DwEF0uDsTXph2bt89p2PtHAoU=";
-
-          # A static library only; there is nothing to run as tests here.
-          doCheck = false;
-
-          installPhase = ''
-            runHook preInstall
-            install -Dm644 -t "$out/lib" target/*/release/librcodesign_ffi.a 2>/dev/null \
-              || install -Dm644 -t "$out/lib" target/release/librcodesign_ffi.a
-            install -Dm644 -t "$out/include" include/rcodesign.h include/module.modulemap
-            runHook postInstall
-          '';
-        };
-
       xtool =
         with final;
         # xtool (https://xtool.sh): builds and packs SwiftPM apps without Xcode. This
@@ -591,7 +567,26 @@
             overrides.swift-rcodesign =
               checkout:
               let
-                library = final.rcodesign;
+                # The Rust code-signing library (apple-codesign) that
+                # swift-rcodesign wraps, built from this very checkout so the
+                # Swift and Rust sides match. Not nixpkgs' rcodesign (the CLI,
+                # used by setup-hook.sh), which has no FFI library: linking
+                # against it left every rcodesign_* symbol undefined.
+                library = rustPlatform.buildRustPackage {
+                  pname = "rcodesign-ffi";
+                  version = "0.2.0";
+                  src = checkout;
+                  cargoHash = "sha256-/Rz0y/XB0MimII0Vh6DwEF0uDsTXph2bt89p2PtHAoU=";
+                  # A static library only; nothing to run as tests here.
+                  doCheck = false;
+                  installPhase = ''
+                    runHook preInstall
+                    install -Dm644 -t "$out/lib" target/*/release/librcodesign_ffi.a 2>/dev/null \
+                      || install -Dm644 -t "$out/lib" target/release/librcodesign_ffi.a
+                    install -Dm644 -t "$out/include" include/rcodesign.h include/module.modulemap
+                    runHook postInstall
+                  '';
+                };
               in
               runCommand "swift-rcodesign-from-source" { nativeBuildInputs = [ perl ]; } ''
                 cp -r ${checkout} $out

@@ -1,0 +1,100 @@
+#!/usr/bin/env perl
+# Regenerate opennic-tlds.txt: the TLDs in OpenNIC's root zone that are not
+# in ICANN's. Both root zones are fetched by zone transfer over TCP through
+# Tor's SocksPort, by address: no DNS lookup is made at all.
+#
+#   ./refresh-opennic-tlds [socks-port] > opennic-tlds.txt
+#
+# OpenNIC's Tier 1 servers and ICANN's public root-zone transfer servers
+# (xfr.lax/xfr.cjr.dns.icann.org) are tried in turn until one answers.
+use strict;
+use warnings;
+use IO::Socket::INET;
+
+my $socks = shift // 9050;
+my @opennic = qw(161.97.219.84 188.226.146.136 104.168.144.17 163.172.168.171
+  94.103.153.176 207.192.71.13 178.63.116.152 209.141.36.19);
+my @icann = qw(192.0.32.132 192.0.47.132);
+
+sub readn {
+    my ($s, $n) = @_;
+    my $b = '';
+    while (length $b < $n) {
+        my $r = sysread($s, my $c, $n - length $b);
+        return undef unless $r;
+        $b .= $c;
+    }
+    return $b;
+}
+
+# The TLDs (names one label below the root with NS records) in the root
+# zone served by $ip, or undef.
+sub root_tlds {
+    my ($ip) = @_;
+    my %tlds;
+    my $ok = eval {
+        local $SIG{ALRM} = sub { die "timeout\n" };
+        alarm 300;
+        my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $socks)
+          or die "socks: $!\n";
+        print $s pack('C3', 5, 1, 0);
+        readn($s, 2) // die "socks\n";
+        print $s pack('C4', 5, 1, 0, 1) . pack('C4', split /\./, $ip) . pack('n', 53);
+        my $rep = readn($s, 10) // die "socks\n";
+        die "socks refused\n" if substr($rep, 1, 1) ne "\0";
+        my $q = pack('n6', 1, 0, 1, 0, 0, 0) . "\0" . pack('n2', 252, 1);
+        print $s pack('n', length $q) . $q;
+        my $soa = 0;
+        while (defined(my $l = readn($s, 2))) {
+            my $m = readn($s, unpack('n', $l)) // die "short\n";
+            my ($id, $fl, $qd, $an) = unpack('n4', $m);
+            die "rcode " . ($fl & 15) . "\n" if $fl & 15;
+            my $name = sub {
+                my ($p) = @_;
+                my (@l, $end);
+                while (1) {
+                    my $c = ord(substr($m, $p, 1));
+                    if ($c >= 192) {
+                        $end //= $p + 2;
+                        $p = unpack('n', substr($m, $p, 2)) & 0x3fff;
+                        next;
+                    }
+                    if ($c == 0) { $end //= $p + 1; last }
+                    push @l, lc substr($m, $p + 1, $c);
+                    $p += $c + 1;
+                }
+                return (\@l, $end);
+            };
+            my $p = 12;
+            for (1 .. $qd) { (undef, $p) = $name->($p); $p += 4 }
+            for (1 .. $an) {
+                (my $o, $p) = $name->($p);
+                my ($t, $c, $ttl, $rl) = unpack('n n N n', substr($m, $p, 10));
+                $p += 10 + $rl;
+                $tlds{ $o->[0] } = 1 if $t == 2 && @$o == 1;
+                if ($t == 6 && ++$soa == 2) { alarm 0; return 1 }
+            }
+        }
+        die "transfer ended early\n";
+    };
+    alarm 0;
+    warn "$ip: $@" unless $ok;
+    return $ok && %tlds ? \%tlds : undef;
+}
+
+sub first_root {
+    for my $ip (@_) {
+        my $t = root_tlds($ip);
+        return ($ip, $t) if $t;
+    }
+    die "no server answered\n";
+}
+
+my ($oip, $o) = first_root(@opennic);
+my ($iip, $i) = first_root(@icann);
+my @gmt = gmtime;
+printf "# TLDs in OpenNIC's root zone that are not in ICANN's: OpenNIC's priority\n";
+printf "# names (localDns.rootContexts.opennic.priority). Regenerate with\n";
+printf "# refresh-opennic-tlds (zone transfers of both roots over Tor).\n";
+printf "# Generated %04d-%02d-%02d from %s and %s.\n", $gmt[5] + 1900, $gmt[4] + 1, $gmt[3], $oip, $iip;
+print "$_\n" for sort grep { !$i->{$_} } keys %$o;

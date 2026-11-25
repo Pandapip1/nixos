@@ -44,6 +44,7 @@ in
         mode = "unixgram";
         path = gvproxySocket;
       };
+      # (The guest's own settings follow below, in nix.linux-builder.config.)
       darwin-builder = {
         # ilama has 8 GB of RAM in total. A guest that size can never be
         # resident alongside macOS, so a busy build made the host thrash
@@ -52,6 +53,29 @@ in
         memorySize = 4 * 1024;
         diskSize = 40 * 1024;
       };
+    };
+
+    # Name lookups are slow, not broken: the guest asks gvproxy, which asks
+    # the Mac's BIND, which resolves everything over Tor (an uncached name
+    # takes several seconds, sometimes over 10). gvproxy's own forward gives
+    # up after a few seconds (Go's resolver: 5 s, 2 tries, no knob), but
+    # BIND keeps resolving and has the answer cached for the next try. So
+    # the guest waits longer and asks again rather than failing a download:
+    # glibc's maximums (30 s per try, 5 tries), and Nix's and fetchurl's
+    # curl retrying with pauses. Never a public resolver.
+    config.networking.resolvconf.extraOptions = [
+      "timeout:30"
+      "attempts:5"
+    ];
+    config.nix.settings = {
+      connect-timeout = 60;
+      download-attempts = 10;
+    };
+    # fetchurl passes these (impureEnvVars) from the daemon's environment
+    # to curl in every fixed-output build.
+    config.systemd.services.nix-daemon.environment = {
+      NIX_CONNECT_TIMEOUT = "60";
+      NIX_CURL_FLAGS = "--retry 10 --retry-delay 10 --retry-all-errors --connect-timeout 60";
     };
   };
 

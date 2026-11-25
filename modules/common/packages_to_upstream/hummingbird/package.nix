@@ -132,6 +132,25 @@
               ) pins
             );
 
+        # Pre-populates the dependency checkouts and pin files, so SwiftPM never reaches
+        # the network, which it cannot do inside the sandbox anyway. Shared by both apps.
+        prepareDependencies = ''
+          mkdir -p .build/checkouts
+          ${lib.concatStringsSep "\n" (
+            lib.mapAttrsToList (name: pin: "ln -s ${checkouts.${name}} '.build/checkouts/${pin.subpath}'") pins
+          )}
+
+          install -m 0600 ${builtins.toFile "workspace-state.json" (builtins.toJSON workspaceState)} \
+            .build/workspace-state.json
+          install -m 0600 ${builtins.toFile "Package.resolved" (builtins.toJSON packageResolved)} \
+            Package.resolved
+
+          # SwiftPM records the path dependency by absolute path, so it has to be the
+          # one in this build's unpacked source rather than whatever resolved last.
+          test -e ${swiftOpenUIPath}/Package.swift \
+            || { echo "error: ${swiftOpenUIPath} is empty; the flake needs self.submodules" >&2; exit 1; }
+        '';
+
         # The path dependency resolves inside the unpacked source, so it needs no pin
         # and no entry of its own beyond what SwiftPM writes back itself.
         swiftOpenUIPath = "Vendor/SwiftOpenUI";
@@ -181,7 +200,11 @@
             "AudioVideo"
             "Video"
           ];
-          mimeTypes = [ "x-scheme-handler/com.eightybps.hummingbird" ];
+          mimeTypes = map (scheme: "x-scheme-handler/${scheme}") [
+            "hummingbird"
+            "com.eightybps.hummingbird"
+            "grayjay"
+          ];
         };
         # The system libraries the SwiftPM build needs, shared by the dev shell and the
         # packaged GTK app so the two cannot drift.
@@ -310,12 +333,12 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
       {
         hummingbird-gtk = final.stdenv.mkDerivation {
           pname = "hummingbird-gtk";
-  version = "0-unstable-2026-11-16";
+  version = "0-unstable-2026-11-24";
   src = final.fetchFromGitHub {
     owner = "Pandapip1";
     repo = "Hummingbird";
-    rev = "694566cd6f74de7914b39a15573ea5e9efed63df";
-    hash = "sha256-rQF5HIZTNt9X/B86rr3aKkLUUEHRW9Iin3XTa6ek8/U=";
+    rev = "9416d38813e0caa4db4dfa9d0ccc8eb6583ee047";
+    hash = "sha256-BhATCEnMgbDW0YOQa+bZlVr5too1Wj96hgkWxyOmXuI=";
     # Vendor/SwiftOpenUI is a submodule; the builds need its content.
     fetchSubmodules = true;
   };
@@ -342,25 +365,10 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
             gst_all_1.gst-plugins-base.dev
           ]);
 
-          # Pre-populate the dependency checkouts so swift-build never reaches the
-          # network, which it cannot do inside the sandbox anyway.
           configurePhase = ''
             runHook preConfigure
 
-            mkdir -p .build/checkouts
-            ${lib.concatStringsSep "\n" (
-              lib.mapAttrsToList (name: pin: "ln -s ${checkouts.${name}} '.build/checkouts/${pin.subpath}'") pins
-            )}
-
-            install -m 0600 ${builtins.toFile "workspace-state.json" (builtins.toJSON workspaceState)} \
-              .build/workspace-state.json
-            install -m 0600 ${builtins.toFile "Package.resolved" (builtins.toJSON packageResolved)} \
-              Package.resolved
-
-            # SwiftPM records the path dependency by absolute path, so it has to be the
-            # one in this build's unpacked source rather than whatever resolved last.
-            test -e ${swiftOpenUIPath}/Package.swift \
-              || { echo "error: ${swiftOpenUIPath} is empty; the flake needs self.submodules" >&2; exit 1; }
+            ${prepareDependencies}
 
             runHook postConfigure
           '';
@@ -428,12 +436,12 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
         };
         hummingbird-macos = final.stdenv.mkDerivation {
           pname = "hummingbird-macos";
-  version = "0-unstable-2026-11-16";
+  version = "0-unstable-2026-11-24";
   src = final.fetchFromGitHub {
     owner = "Pandapip1";
     repo = "Hummingbird";
-    rev = "694566cd6f74de7914b39a15573ea5e9efed63df";
-    hash = "sha256-rQF5HIZTNt9X/B86rr3aKkLUUEHRW9Iin3XTa6ek8/U=";
+    rev = "9416d38813e0caa4db4dfa9d0ccc8eb6583ee047";
+    hash = "sha256-BhATCEnMgbDW0YOQa+bZlVr5too1Wj96hgkWxyOmXuI=";
     # Vendor/SwiftOpenUI is a submodule; the builds need its content.
     fetchSubmodules = true;
   };
@@ -443,6 +451,14 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
             swift
             swiftpm
             writableTmpDirAsHomeHook
+          ];
+
+          xtoolFlags = [
+            # nixpkgs' Swift leaves cross-import overlays off (Xcode's compiler turns
+            # them on), so PermissionKit's AppKit overlay (AskCenter.ask(_:in:)) never
+            # loads. xtool forwards flags to SwiftPM only through -Xswiftpm.
+            "-Xswiftpm" "-Xswiftc" "-Xswiftpm" "-Xfrontend"
+            "-Xswiftpm" "-Xswiftc" "-Xswiftpm" "-enable-cross-import-overlays"
           ];
 
           # The macOS 26 SDK: the newest whose SwiftUI @State is still a plain property
@@ -459,8 +475,7 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
           ];
 
           postConfigure = ''
-            # TODO: Gone missing?
-            #''${pinData.deps.configure}
+            ${prepareDependencies}
             # The newest SDK among the inputs normally wins, and nixpkgs' Swift brings
             # the 27 SDK along; select 26 explicitly (xtool keeps SDKROOT).
             export DEVELOPER_DIR=${final.apple-sdk_26}

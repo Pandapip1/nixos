@@ -21,6 +21,7 @@ let
   torPidFile = "/var/db/tor/tor.pid";
   # Created at start (rndc-confgen); /etc/bind/rndc.key is where rndc looks.
   rndcKeyFile = "/etc/bind/rndc.key";
+  namedKeysDir = "/var/db/named";
   # launchd loads daemons at boot before the Nix store volume is mounted; a
   # job whose program isn't there yet fails (EX_CONFIG) and isn't retried.
   # After the macOS 27 reboot tor, the pf anchor job and the captive-portal
@@ -39,6 +40,9 @@ let
   torRunGroup = if overTor then "wheel" else torUser;
   bindConfig = config.localDns.bindConfig {
     directory = "/var/run/named";
+    # /var/run is emptied at boot; the root contexts' managed keys
+    # (RFC 5011 state of their initial-ds anchors) must persist.
+    keysDirectory = namedKeysDir;
     inherit rndcKeyFile;
     logDestination = ''file "${namedLogDir}/named.log" versions 5 size 2m'';
     errorLogDestination = ''file "${namedLogDir}/query-errors.log" versions 3 size 1m'';
@@ -149,7 +153,7 @@ let
       set -euo pipefail
       ${flushSystemCache}
 
-      install -d -m 755 -o ${namedUser} -g ${namedUser} /var/run/named /var/run/named/slaves
+      install -d -m 755 -o ${namedUser} -g ${namedUser} /var/run/named ${namedKeysDir}
       chown -R ${namedUser}:${namedUser} /var/run/named
       install -m 644 -o ${namedUser} -g ${namedUser} /dev/null ${captivePortalConfig}
 ${lib.optionalString overTor ''

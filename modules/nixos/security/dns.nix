@@ -101,6 +101,9 @@ in
       extraArgs = dnsCfg.namedArgs;
       configFile = config.localDns.bindConfig {
         directory = "/run/named";
+        # /run is emptied at boot; the root contexts' managed keys (RFC 5011
+        # state of their initial-ds anchors) must persist.
+        keysDirectory = "/var/lib/named";
         rndcKeyFile = "/etc/bind/rndc.key";
       };
     };
@@ -171,6 +174,10 @@ in
     "d /run/named 0755 named named -"
     "f ${captivePortalConfig} 0644 named named -"
   ];
+
+  # The root contexts' managed keys (keysDirectory above): the unit runs
+  # with ProtectSystem=strict, so the directory must be its StateDirectory.
+  systemd.services.bind.serviceConfig.StateDirectory = "named";
 
   systemd.services.bind-captive-portal = {
     description = "Update BIND forwarding for captive portal probes";

@@ -127,7 +127,7 @@ pkgs.testers.runNixOSTest {
     with subtest("the keyserver hands out a revocation and a new subkey"):
         # What the refresh would fetch (the VM has no Tor or keyserver).
         server.succeed(
-            "gpg --homedir /var/lib/gpg-authorized-keys/alice/gnupg --batch --import ${keys}/later.asc"
+            "${pkgs.gnupg}/bin/gpg --homedir /var/lib/gpg-authorized-keys/alice/gnupg --batch --import ${keys}/later.asc"
         )
         server.succeed("systemctl start gpg-authorized-keys.service")
         login("grip-alice-1", True)
