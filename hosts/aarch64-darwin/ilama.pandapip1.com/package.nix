@@ -28,6 +28,9 @@
     vscodium
   ];
 
+  # Offload builds to nixbuild.net too (alongside berry).
+  nixbuild-net.enable = true;
+
   # Matches the fresh Nix install (nixbld gid 350).
   system.stateVersion = 6;
 }
