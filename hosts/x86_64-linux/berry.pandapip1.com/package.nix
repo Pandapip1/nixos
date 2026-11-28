@@ -56,6 +56,18 @@
     enable = true;
   };
 
+  # Remote Linux builder for ilama: its nix-daemon builds here over SSH.
+  # aarch64-linux runs through binfmt emulation.
+  users.users.nixremote = {
+    isSystemUser = true;
+    group = "nixremote";
+    shell = "/run/current-system/sw/bin/bash";
+    openssh.authorizedKeys.keys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIML1kaql5KXhyp/jTM4IEPjWubKbcx+gGNJIekyBta7T ilama-nix-daemon" ];
+  };
+  users.groups.nixremote = { };
+  nix.settings.trusted-users = [ "nixremote" ];
+  boot.binfmt.emulatedSystems = [ "aarch64-linux" ];
+
   # Get key for berry.pandapip1.com
   security.acme = {
     acceptTerms = true;
