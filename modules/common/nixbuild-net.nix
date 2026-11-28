@@ -86,10 +86,9 @@ in
           })
           (
             lib.filter (system: (config.nixpkgs.hostPlatform != system || (!cfg.crossOnly))) [
+              # nixbuild.net builds Linux only ("unknown system: aarch64-darwin").
               "x86_64-linux"
-              "x86_64-darwin"
               "aarch64-linux"
-              "aarch64-darwin"
             ]
           );
     };
