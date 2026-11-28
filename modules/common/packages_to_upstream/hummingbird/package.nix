@@ -333,12 +333,12 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
       {
         hummingbird-gtk = final.stdenv.mkDerivation {
           pname = "hummingbird-gtk";
-  version = "0-unstable-2026-11-24";
+  version = "0-unstable-2026-11-28";
   src = final.fetchFromGitHub {
     owner = "Pandapip1";
     repo = "Hummingbird";
-    rev = "9416d38813e0caa4db4dfa9d0ccc8eb6583ee047";
-    hash = "sha256-BhATCEnMgbDW0YOQa+bZlVr5too1Wj96hgkWxyOmXuI=";
+    rev = "fb023e3412c96934ae78969cd5957adcb0991104";
+    hash = "sha256-/FQqL9cihXKD+D8yjM4uZnrA6qKpc8OJ2pLkopLDePk=";
     # Vendor/SwiftOpenUI is a submodule; the builds need its content.
     fetchSubmodules = true;
   };
@@ -436,12 +436,12 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
         };
         hummingbird-macos = final.stdenv.mkDerivation {
           pname = "hummingbird-macos";
-  version = "0-unstable-2026-11-24";
+  version = "0-unstable-2026-11-28";
   src = final.fetchFromGitHub {
     owner = "Pandapip1";
     repo = "Hummingbird";
-    rev = "9416d38813e0caa4db4dfa9d0ccc8eb6583ee047";
-    hash = "sha256-BhATCEnMgbDW0YOQa+bZlVr5too1Wj96hgkWxyOmXuI=";
+    rev = "fb023e3412c96934ae78969cd5957adcb0991104";
+    hash = "sha256-/FQqL9cihXKD+D8yjM4uZnrA6qKpc8OJ2pLkopLDePk=";
     # Vendor/SwiftOpenUI is a submodule; the builds need its content.
     fetchSubmodules = true;
   };
