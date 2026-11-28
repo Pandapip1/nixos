@@ -472,6 +472,7 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
             (darwinMinVersionHook "15.0")
             # nixpkgs' SDK leaves out headers of libraries nixpkgs provides itself
             sqlite
+            zlib
           ];
 
           postConfigure = ''
@@ -480,10 +481,10 @@ writeTextDir "lib/pkgconfig/sysprof-capture-4.pc" ''
             # the 27 SDK along; select 26 explicitly (xtool keeps SDKROOT).
             export DEVELOPER_DIR=${final.apple-sdk_26}
             export SDKROOT=${final.apple-sdk_26.sdkroot}
-            # sqlite3.h and libsqlite3, for Hummingbird's CSQLite module. xtool runs
-            # SwiftPM itself, so these go through clang's environment, not flags.
-            export CPATH=${lib.getDev final.sqlite}/include''${CPATH:+:$CPATH}
-            export LIBRARY_PATH=${lib.getLib final.sqlite}/lib''${LIBRARY_PATH:+:$LIBRARY_PATH}
+            # sqlite3.h/libsqlite3 (CSQLite) and zlib.h/libz (ATAppSync's CZlib). xtool
+            # runs SwiftPM itself, so these go through clang's environment, not flags.
+            export CPATH=${lib.getDev final.sqlite}/include:${lib.getDev final.zlib}/include''${CPATH:+:$CPATH}
+            export LIBRARY_PATH=${lib.getLib final.sqlite}/lib:${lib.getLib final.zlib}/lib''${LIBRARY_PATH:+:$LIBRARY_PATH}
             # xtool's default is Swift Build; the native build system is used here.
             export XTOOL_BUILD_SYSTEM=native
           '';
