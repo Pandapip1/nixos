@@ -12,6 +12,8 @@
         programs.zsh.enable = true;
         programs.fish.enable = true;
         programs.nushell.enable = true;
+        # Same session variables as the other shells.
+        programs.nushell.loadSessionVariables = true;
       }
     ];
   } // lib.optionalAttrs (config.moduleClass == "nixos") {
