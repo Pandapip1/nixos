@@ -21,10 +21,5 @@
 
   services.tailscale.enable = true;
 
-  # Packages I use here
-  extraProfiles.singleton.packages = with pkgs; [
-    claude-code
-  ];
-
   system.stateVersion = "26.11";
 }
