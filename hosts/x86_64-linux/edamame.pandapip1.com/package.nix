@@ -27,4 +27,9 @@
   ];
 
   system.stateVersion = "25.11";
+
+  services.qd-criu = {
+    enable = true;
+    users = [ "gavin" ];
+  };
 }
