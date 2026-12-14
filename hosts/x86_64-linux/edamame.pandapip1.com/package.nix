@@ -26,6 +26,8 @@
     motoc
   ];
 
+  services.openssh.enable = true;
+
   system.stateVersion = "26.11";
 
   services.qd-criu = {
