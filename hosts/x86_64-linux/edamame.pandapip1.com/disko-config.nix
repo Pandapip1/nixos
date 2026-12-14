@@ -1,6 +1,6 @@
 {
   disko.devices.disk = {
-    root.device = "/dev/disk/by-id/TODO";
+    root.device = "/dev/disk/by-id/ata-Fanxiang_S102_Pro_1TB_MX_00000000000060519";
   };
   disko.devices = {
     disk = {
