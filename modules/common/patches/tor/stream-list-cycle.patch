@@ -1,0 +1,98 @@
+From: Gavin Zhao <gavin@empryo.com>
+Subject: [PATCH 1/2] Fix a p_streams cycle that spins the main loop forever
+
+link_apconn_to_circ() sets conn->next_stream = circ->p_streams and then
+circ->p_streams = conn. If the same stream is attached twice while it is
+already the head, that sets next_stream to conn itself: a one-node cycle.
+
+Sampled on a wedged Tor (500/500 main-thread samples in
+get_unique_stream_id_by_circ walking p_streams), the list is cyclic:
+next_stream points back into the list, so the walk never returns to poll()
+and Tor stops answering every listener while staying alive and burning CPU.
+
+Refuse the double attach, and bound both walks so a corrupt list fails a
+stream instead of hanging the process.
+---
+src/core/or/circuituse.c      | 39 +++++++++++++++++++++++++++++++++++++++
+src/core/or/connection_edge.c | 15 +++++++++++++++
+2 files changed, 54 insertions(+)
+
+--- a/src/core/or/circuituse.c
++++ b/src/core/or/circuituse.c
+@@ -2844,6 +2844,24 @@
+   return 0;
+ }
+ 
++/** Return true iff <b>conn</b> is already linked into <b>circ</b>'s
++ * p_streams list. Bounded: if the list is already cyclic (which must never
++ * happen) this returns false instead of looping forever. */
++static bool
++circuit_has_edge_conn(const origin_circuit_t *circ,
++                      const edge_connection_t *conn)
++{
++  const edge_connection_t *tmpconn;
++  uint32_t seen = 0;
++  for (tmpconn = circ->p_streams; tmpconn; tmpconn = tmpconn->next_stream) {
++    if (tmpconn == conn)
++      return true;
++    if (++seen > (1<<16))
++      return false;
++  }
++  return false;
++}
++
+ /** Attach the AP stream <b>apconn</b> to circ's linked list of
+  * p_streams. Also set apconn's cpath_layer to <b>cpath</b>, or to the last
+  * hop in circ's cpath if <b>cpath</b> is NULL.
+@@ -2865,6 +2883,21 @@
+ 
+   /* reset it, so we can measure circ timeouts */
+   ENTRY_TO_CONN(apconn)->timestamp_last_read_allowed = time(NULL);
++
++  /* Attaching a stream that is already in p_streams would make it point at
++   * itself through next_stream, turning the list into a cycle. A later
++   * get_unique_stream_id_by_circ() walk would then never reach NULL and spin
++   * the main loop forever, which is how a wedged Tor stops answering its
++   * listeners while staying alive. This must not happen, but recovering is
++   * cheap and far better than a hang. */
++  if (BUG(circuit_has_edge_conn(circ, ENTRY_TO_EDGE_CONN(apconn)))) {
++    log_warn(LD_BUG, "Stream %u is already attached to circuit %u; not "
++             "attaching it twice.",
++             (unsigned)ENTRY_TO_EDGE_CONN(apconn)->stream_id,
++             (unsigned)circ->global_identifier);
++    return;
++  }
++
+   ENTRY_TO_EDGE_CONN(apconn)->next_stream = circ->p_streams;
+   ENTRY_TO_EDGE_CONN(apconn)->on_circuit = TO_CIRCUIT(circ);
+   /* assert_connection_ok(conn, time(NULL)); */
+--- a/src/core/or/connection_edge.c
++++ b/src/core/or/connection_edge.c
+@@ -3308,9 +3308,24 @@
+   }
+   if (test_stream_id == 0)
+     goto again;
+-  for (tmpconn = circ->p_streams; tmpconn; tmpconn=tmpconn->next_stream)
+-    if (tmpconn->stream_id == test_stream_id)
+-      goto again;
++  {
++    /* A well-formed p_streams list has one node per live stream. Seeing this
++     * many nodes means next_stream points back into the list (a cycle), and
++     * this walk would never end: it would spin the main loop forever and Tor
++     * would stop answering its listeners while staying alive. Fail instead. */
++    uint32_t seen = 0;
++    for (tmpconn = circ->p_streams; tmpconn; tmpconn = tmpconn->next_stream) {
++      if (tmpconn->stream_id == test_stream_id)
++        goto again;
++      if (++seen > (1<<16)) {
++        log_warn(LD_BUG, "p_streams list on circuit %u appears to be cyclic "
++                 "(stream %d may have been attached twice); failing to "
++                 "allocate a stream ID.",
++                 (unsigned)circ->global_identifier, (int)test_stream_id);
++        return 0;
++      }
++    }
++  }
+ 
+   if (connection_half_edge_find_stream_id(circ->half_streams,
+                                            test_stream_id))

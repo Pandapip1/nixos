@@ -18,6 +18,9 @@
         in
         tor.overrideAttrs (old: {
           pname = "tor-pf";
+          patches = (old.patches or [ ]) ++ [
+            ../patches/tor/stream-list-cycle.patch
+          ];
           # Apple's pf names these fields differently from the BSD pf Tor targets:
           # addresses are v4addr/v6addr and ports sit in an xport union. Rewrite only
           # the uses of the NAT-lookup structure (always called pnl in Tor).
