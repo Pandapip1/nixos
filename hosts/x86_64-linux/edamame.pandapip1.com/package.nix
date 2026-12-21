@@ -28,6 +28,12 @@
 
   services.openssh.enable = true;
 
+  # Non-root access to the FPGA USB adapters (USB-Blaster, FT2232, J-Link)
+  services.udev.packages = [
+    pkgs.openocd
+    pkgs.openfpgaloader
+  ];
+
   system.stateVersion = "26.11";
 
   services.qd-criu = {
