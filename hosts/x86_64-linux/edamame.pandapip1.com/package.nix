@@ -26,6 +26,9 @@
     motoc
   ];
 
+  # Hummingbird does not build on Linux yet: see Hummingbird branch work/pandapipbot/linux-compat-isolation and docs/linux-platform-abstractions.md
+  programs.hummingbird-gtk.enable = false;
+
   services.openssh.enable = true;
 
   # Non-root access to the FPGA USB adapters (USB-Blaster, FT2232, J-Link)
