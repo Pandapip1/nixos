@@ -7,7 +7,6 @@
   imports = [
     ./hardware-configuration.nix
     ./additional-sessions.nix
-    ./stardust.nix
   ];
 
   # Graphical greeter
