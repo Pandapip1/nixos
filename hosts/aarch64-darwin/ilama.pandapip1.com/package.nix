@@ -28,6 +28,11 @@
     vscodium
   ];
 
+  services.qd-ioswap = {
+    enable = true;
+    users = [ "gavin" ];
+  };
+
   # Offload builds to nixbuild.net too (alongside berry).
   nixbuild-net.enable = true;
 

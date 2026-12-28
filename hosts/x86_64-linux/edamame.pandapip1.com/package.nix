@@ -43,4 +43,9 @@
     enable = true;
     users = [ "gavin" ];
   };
+
+  services.qd-ioswap = {
+    enable = true;
+    users = [ "gavin" ];
+  };
 }
