@@ -4,6 +4,8 @@
       bind = prev.bind.overrideAttrs (prevAttrs: {
         patches = (prevAttrs.patches or [ ]) ++ [
           ./local-resolver.patch
+          # Upstreamable on its own (applies to plain 9.20.30 too).
+          ./stale-referral-servfail.patch
         ];
         # The multiroot query plugin (see multiroot/multiroot.c); the patch
         # adds it to bin/plugins/Makefile.in, so it is built against this

@@ -1,0 +1,85 @@
+serve-stale: SERVFAIL when only a delegation is cached after a failed fetch
+
+When recursion fails and serve-stale looks in the cache, a cached
+delegation (DNS_R_DELEGATION) counted as an answer: query_lookup()
+went on to follow it, ns_query_recurse() was called again with the
+same name, type and domain, and its loop check refused it. The client
+got SERVFAIL, logged as "recursion loop detected" and "query failed
+(failure)", and the log never said why the fetch had failed.
+
+A delegation found by the stale lookup is what the failed fetch was
+following, so it is neither a stale nor a fresh answer: answer SERVFAIL
+straight away, and name the fetch's error in the serve-stale log line:
+
+  www.example A resolver failure (timed out), stale answer unavailable (delegation)
+
+--- a/lib/ns/include/ns/query.h
++++ b/lib/ns/include/ns/query.h
+@@ -234,6 +234,9 @@
+ 
+ 	isc_result_t result; /* query result */
+ 	int	     line;   /* line to report error */
++
++	isc_result_t fetch_result; /* why recursion failed, when
++				    * looking for a stale answer */
+ };
+ 
+ typedef isc_result_t (*ns_query_starthookasync_t)(query_ctx_t *qctx,
+--- a/lib/ns/query.c
++++ b/lib/ns/query.c
+@@ -5908,6 +5908,7 @@
+ 	unsigned int dboptions;
+ 	dns_ttl_t stale_refresh = 0;
+ 	bool dbfind_stale = false;
++	bool referral = false;
+ 	bool stale_timeout = false;
+ 	bool answer_found = false;
+ 	bool stale_found = false;
+@@ -6015,8 +6016,16 @@
+ 	 */
+ 	stale_timeout = ((dboptions & DNS_DBFIND_STALETIMEOUT) != 0);
+ 
++	/*
++	 * After a failed fetch, a delegation is no answer: it is what the
++	 * failed fetch was following, and following it again would only
++	 * repeat that fetch.
++	 */
++	referral = dbfind_stale && result == DNS_R_DELEGATION;
++
+ 	if (dns_rdataset_isassociated(qctx->rdataset) &&
+-	    dns_rdataset_count(qctx->rdataset) > 0 && !STALE(qctx->rdataset))
++	    dns_rdataset_count(qctx->rdataset) > 0 && !STALE(qctx->rdataset) &&
++	    !referral)
+ 	{
+ 		/* Found non-stale usable rdataset. */
+ 		answer_found = true;
+@@ -6031,7 +6040,7 @@
+ 
+ 		if (dns_rdataset_isassociated(qctx->rdataset) &&
+ 		    dns_rdataset_count(qctx->rdataset) > 0 &&
+-		    STALE(qctx->rdataset))
++		    STALE(qctx->rdataset) && !referral)
+ 		{
+ 			stale_found = true;
+ 			if (result == DNS_R_NCACHENXDOMAIN ||
+@@ -6051,8 +6060,10 @@
+ 	if (dbfind_stale) {
+ 		isc_log_write(ns_lctx, NS_LOGCATEGORY_SERVE_STALE,
+ 			      NS_LOGMODULE_QUERY, ISC_LOG_INFO,
+-			      "%s %s resolver failure, stale answer %s (%s)",
++			      "%s %s resolver failure (%s), stale answer %s "
++			      "(%s)",
+ 			      namebuf, typebuf,
++			      isc_result_totext(qctx->fetch_result),
+ 			      stale_found ? "used" : "unavailable",
+ 			      isc_result_totext(result));
+ 		if (stale_found) {
+@@ -7538,6 +7549,8 @@
+ 
+ 	if (dns_view_staleanswerenabled(qctx->client->view)) {
+ 		isc_result_t ret;
++
++		qctx->fetch_result = result;
+ 		ret = query_getdb(qctx->client, qctx->client->query.qname,
+ 				  qctx->client->query.qtype, qctx->options,
+ 				  &qctx->zone, &qctx->db, &qctx->version,
