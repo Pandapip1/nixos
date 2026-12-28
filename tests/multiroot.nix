@@ -16,7 +16,18 @@ let
   ips = {
     icann = "10.53.0.1";
     opennic = "10.53.0.2";
+    # The "dead" zone's only server: on lo, but every packet to it is
+    # dropped, so it never answers (a server that blocks the resolver, like
+    # Intel's name servers for most Tor exits). Not a private address, so
+    # the resolver reaches it over TCP only, as it does public servers.
+    unreachable = "192.0.2.53";
   };
+
+  # Delegated from both roots, unsigned, to a server that never answers.
+  unreachableDelegation = ''
+    dead.           300 NS ns.dead.
+    ns.dead.        300 A ${ips.unreachable}
+  '';
 
   # Data in each root zone itself (no delegation needed), plus unsigned
   # delegations (no DS) for the insecure cases.
@@ -27,6 +38,7 @@ let
     bad.com.        300 A 192.0.2.4
     org.            300 NS ns.org.
     ns.org.         300 A ${ips.icann}
+    ${unreachableDelegation}
   '';
   opennicData = ''
     www.geek.       300 A 198.51.100.1
@@ -38,6 +50,7 @@ let
     ns.bbs.         300 A ${ips.opennic}
     net.            300 NS ns.net.
     ns.net.         300 A ${ips.opennic}
+    ${unreachableDelegation}
   '';
 
   # Sign "." for one root; tamper with the names in 'tamper' afterwards (the
@@ -135,17 +148,31 @@ pkgs.testers.runNixOSTest {
       systemd.services.test-roots = {
         wantedBy = [ "multi-user.target" ];
         before = [ "bind.service" ];
-        path = [ pkgs.iproute2 ];
+        path = [
+          pkgs.iproute2
+          pkgs.nftables
+        ];
         preStart = ''
           ip address replace ${ips.icann}/32 dev lo
           ip address replace ${ips.opennic}/32 dev lo
+          ip address replace ${ips.unreachable}/32 dev lo
+          nft -f ${pkgs.writeText "drop-unreachable.nft" ''
+            table inet unreachable {
+              chain input {
+                type filter hook input priority 0;
+                ip daddr ${ips.unreachable} drop
+              }
+            }
+          ''}
           install -d /run/test-roots
         '';
         serviceConfig.ExecStart = "${pkgs.bind}/bin/named -f -c ${rootsConf}";
       };
 
       localDns = {
-        recurseOverTor = false;
+        # The resolver options as deployed (TCP to public servers, the
+        # timeouts); every server here but the unreachable one is private.
+        recurseOverTor = true;
         defaultRoot = {
           rootServers = [ ips.icann ];
           trustAnchor = anchorOf icannRoot;
@@ -179,8 +206,11 @@ pkgs.testers.runNixOSTest {
       ];
     };
 
-  testScript = ''
+  testScript =
+    { nodes, ... }:
+    ''
     import re
+    import time
 
     resolver = machine
     machine.start()
@@ -235,6 +265,26 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the clients' view knows its root context"):
         resolver.succeed("journalctl -u bind | grep -q \"view 'default': root context 'opennic'\"")
+
+    with subtest("unreachable authority: one fetch, then SERVFAIL naming why"):
+        timeout_ms = int(resolver.succeed(
+            "grep -oE 'resolver-query-timeout [0-9]+' ${nodes.machine.services.bind.configFile} | grep -oE '[0-9]+'"
+        ))
+        cursor = resolver.succeed("journalctl -u bind --show-cursor -n 1 | sed -n 's/^-- cursor: //p'").strip()
+        fetch_s = timeout_ms / 1000
+        # Long enough for the two fetches the resolver used to make, and one more.
+        start = time.monotonic()
+        out = resolver.succeed(f"dig +time={int(3 * fetch_s)} +tries=1 @127.0.0.1 www.dead A || true")
+        elapsed = time.monotonic() - start
+        log = resolver.succeed(f"journalctl -u bind --after-cursor='{cursor}' -o cat")
+        print(f"www.dead: {elapsed:.1f} s, resolver-query-timeout {timeout_ms} ms")
+        print(log)
+        status = re.search(r"status: (\w+)", out)
+        assert status and status.group(1) == "SERVFAIL", f"www.dead: expected SERVFAIL, got {out}"
+        fetches = elapsed / fetch_s
+        assert fetches < 1.5, f"www.dead: SERVFAIL after {elapsed:.1f} s, {fetches:.1f} fetches' time, not one"
+        assert "recursion loop detected" not in log, "www.dead: recursed again after the failed fetch"
+        assert re.search(r"www\.dead A resolver failure \(timed out\)", log), "www.dead: the fetch's error is not logged"
 
     with subtest("names under the clients' view's own zones stay there"):
         resolver.succeed("dig +time=3 +tries=1 @127.0.0.1 abcdefghijklmnop.onion A || true")
