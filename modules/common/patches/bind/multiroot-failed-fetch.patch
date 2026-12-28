@@ -1,0 +1,63 @@
+Local patch, for the multiroot plugin: after the plugin's own fetch in the
+view it chose has failed, look up stale data only, instead of fetching
+the same name again.
+
+The plugin (multiroot/multiroot.c) sets NS_QUERYATTR_ROOTCTXFAILED and
+rootctx_result before it resumes the query; ns__query_start() then sets
+up the stale-only lookup that query_usestale() sets up after a failed
+fetch, with the fetch's error for the serve-stale log line
+(stale-referral-servfail.patch). Without this, a name whose servers
+don't answer took two full resolver-query-timeouts to fail.
+
+--- a/lib/ns/include/ns/query.h
++++ b/lib/ns/include/ns/query.h
+@@ -154,6 +154,9 @@
+ 	dns_keytag_t root_key_sentinel_keyid;
+ 	bool	     root_key_sentinel_is_ta;
+ 	bool	     root_key_sentinel_not_ta;
++
++	/* Local patch: why the multiroot plugin's fetch failed. */
++	isc_result_t rootctx_result;
+ };
+ 
+ #define NS_QUERYATTR_RECURSIONOK     0x000001
+@@ -176,6 +179,11 @@
+ #define NS_QUERYATTR_ANSWERED	     0x040000
+ /* Local patch: the multiroot plugin chose this view for the query. */
+ #define NS_QUERYATTR_ROOTCTXDONE 0x080000
++/*
++ * Local patch: the multiroot plugin's fetch in the chosen view failed
++ * (rootctx_result); look for a stale answer only.
++ */
++#define NS_QUERYATTR_ROOTCTXFAILED 0x100000
+ 
+ typedef struct query_ctx query_ctx_t;
+ 
+--- a/lib/ns/query.c
++++ b/lib/ns/query.c
+@@ -5610,6 +5610,25 @@
+ 	client->query.dboptions &= ~(DNS_DBFIND_STALETIMEOUT |
+ 				     DNS_DBFIND_STALEOK);
+ 
++	/*
++	 * Local patch: the multiroot plugin already fetched this name in this
++	 * view, and the fetch failed. Look for a stale answer only, as
++	 * query_usestale() does after a failed fetch of our own, rather than
++	 * fetching again.
++	 */
++	if ((client->query.attributes & NS_QUERYATTR_ROOTCTXFAILED) != 0) {
++		client->query.attributes &= ~NS_QUERYATTR_ROOTCTXFAILED;
++		if (!dns_view_staleanswerenabled(client->view)) {
++			QUERY_ERROR(qctx, DNS_R_SERVFAIL);
++			return ns_query_done(qctx);
++		}
++		client->query.dboptions |= DNS_DBFIND_STALEOK;
++		if (client->query.rootctx_result == ISC_R_TIMEDOUT) {
++			client->query.dboptions |= DNS_DBFIND_STALESTART;
++		}
++		qctx->fetch_result = client->query.rootctx_result;
++	}
++
+ 	CALL_HOOK(NS_QUERY_START_BEGIN, qctx);
+ 
+ 	/*

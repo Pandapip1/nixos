@@ -26,8 +26,9 @@
  *  4. otherwise a context with a secure negative answers (nonexistence
  *     proved, and nobody validated the name);
  *  5. otherwise (the priority context failed, nobody else proved
- *     anything) the priority context answers through BIND's normal query
- *     processing, which may still serve its own stale data or SERVFAIL.
+ *     anything) the priority context answers from its own stale data, or
+ *     SERVFAIL naming why its fetch failed; it does not fetch again
+ *     (NS_QUERYATTR_ROOTCTXFAILED, multiroot-failed-fetch.patch).
  *
  * "Answers" means the query continues in that view: the client's view is
  * switched to it, and BIND's ordinary query code builds the response from
@@ -288,9 +289,15 @@ finish(mr_query_t *q) {
 	dns_rdatatype_format(q->qtype, typebuf, sizeof(typebuf));
 	for (unsigned int i = 0; i < q->nctx; i++) {
 		size_t len = strlen(outcomes);
-		snprintf(outcomes + len, sizeof(outcomes) - len, "%s%s=%s%s",
-			 i == 0 ? "" : " ", q->ctx[i].view->name,
+		snprintf(outcomes + len, sizeof(outcomes) - len,
+			 "%s%s=%s%s%s%s%s", i == 0 ? "" : " ",
+			 q->ctx[i].view->name,
 			 outcome_names[q->ctx[i].outcome],
+			 q->ctx[i].outcome == MR_FAIL ? "(" : "",
+			 q->ctx[i].outcome == MR_FAIL
+				 ? isc_result_totext(q->ctx[i].result)
+				 : "",
+			 q->ctx[i].outcome == MR_FAIL ? ")" : "",
 			 i == prio ? "(priority)" : "");
 	}
 
@@ -318,6 +325,11 @@ finish(mr_query_t *q) {
 	       "multiroot: %s/%s: %s: answered from %s", namebuf, typebuf,
 	       outcomes, q->ctx[winner].view->name);
 
+	if (q->ctx[winner].outcome == MR_FAIL) {
+		/* Its fetch failed: answer from its stale data only. */
+		client->query.attributes |= NS_QUERYATTR_ROOTCTXFAILED;
+		client->query.rootctx_result = q->ctx[winner].result;
+	}
 	if (winner == 0) {
 		/* Stay in this view; the plugin lets the resumed query pass. */
 		client->query.attributes |= NS_QUERYATTR_ROOTCTXDONE;
