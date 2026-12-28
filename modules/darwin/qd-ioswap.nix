@@ -7,14 +7,15 @@
 
 let
   cfg = config.services.qd-ioswap;
+  src = ./qd-ioswap-src;
   helper = pkgs.runCommandCC "qd-ioswap" { } ''
     mkdir -p $out/bin
-    $CC -O2 -Wall -Wextra -Werror -o $out/bin/qd-ioswap ${./qd-ioswap-src/darwin.c}
+    $CC -O2 -Wall -Wextra -Werror -o $out/bin/qd-ioswap ${src}/main.c ${src}/darwin.c
   '';
 in
 {
   options.services.qd-ioswap = {
-    enable = lib.mkEnableOption "qd-ioswap, the root helper that reports per-process disk I/O and page-ins to the fpgacc queue (qd) brake";
+    enable = lib.mkEnableOption "qd-ioswap, the root helper that reports per-process disk I/O and page-ins to the fpgacc queue (qd) brake, and stops and resumes the nix builders of a braked job";
     users = lib.mkOption {
       type = with lib.types; listOf str;
       default = [ ];
