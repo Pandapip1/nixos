@@ -1,4 +1,6 @@
+#include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -58,4 +60,17 @@ int proc_parent_uid(pid_t pid, pid_t *ppid, uid_t *uid) {
 int proc_argv0(pid_t pid, char *buf, size_t len) {
   size_t n;
   return read_file(pid, "cmdline", buf, len, &n) || n == 0 ? -1 : 0;
+}
+
+int proc_list(pid_t *pids, int max) {
+  DIR *d = opendir("/proc");
+  if (!d) return -1;
+  int n = 0;
+  for (struct dirent *e; n < max && (e = readdir(d));) {
+    char *end;
+    long v = strtol(e->d_name, &end, 10);
+    if (*e->d_name && !*end && v > 0) pids[n++] = (pid_t)v;
+  }
+  closedir(d);
+  return n;
 }
