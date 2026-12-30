@@ -39,3 +39,8 @@ int proc_argv0(pid_t pid, char *buf, size_t len) {
   buf[n] = 0;
   return 0;
 }
+
+int proc_list(pid_t *pids, int max) {
+  int bytes = proc_listallpids(pids, max * (int)sizeof(pid_t));
+  return bytes < 0 ? -1 : bytes / (int)sizeof(pid_t);
+}
